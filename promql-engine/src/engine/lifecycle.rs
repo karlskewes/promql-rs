@@ -383,7 +383,10 @@ async fn typed_instant_queries_reset_consumed_source_exchanges_for_every_result_
         ] {
             let source = CachedExchangeSource::default();
             let plan = engine.plan_instant_async(&source, query, at).await.unwrap();
-            let prepared = engine.prepare_plan(plan).await.unwrap();
+            let prepared = engine
+                .prepare_plan(&engine.ctx.state(), plan)
+                .await
+                .unwrap();
             if kind == ValueType::Vector {
                 assert_exchanges(&prepared);
             }
