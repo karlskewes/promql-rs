@@ -19,13 +19,16 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::{self, ExecutionPlan};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use futures::StreamExt;
 
 use promql_parser::ast::Expr;
 use promql_parser::{Parser, ParserOptions};
@@ -459,6 +462,11 @@ impl Engine {
     }
 }
 
+/// The collected batches are reserved from the memory pool of `task_ctx`
+/// until finalization ends: DataFusion leaves the charge of held batches to
+/// the consumer that holds them, and here that is the collector. A counter
+/// charges each buffer once: batches can be slices of one buffer, and the
+/// size of each batch alone counts that buffer once for each slice.
 async fn collect(
     prepared: &PreparedQuery,
     task_ctx: Arc<TaskContext>,
@@ -467,7 +475,18 @@ async fn collect(
     // miss cancellation and let concurrent executions share exchange state.
     // SeriesSetExec::reset_state also resets its protected source subtree.
     let exec = reset_plan_states(Arc::clone(prepared.physical_plan())).map_err(lift)?;
-    let batches = physical_plan::collect(exec, task_ctx).await.map_err(lift)?;
+    let reservation =
+        MemoryConsumer::new("PromQL result").register(&task_ctx.runtime_env().memory_pool);
+    let mut counter = RecordBatchMemoryCounter::new();
+    let mut stream = physical_plan::execute_stream(exec, task_ctx).map_err(lift)?;
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.map_err(lift)?;
+        reservation
+            .try_grow(counter.count_batch(&batch))
+            .map_err(lift)?;
+        batches.push(batch);
+    }
     labelset::finalize(&batches, prepared.result_order == ResultOrder::Preserve)
 }
 
@@ -813,5 +832,46 @@ mod tests {
                 assert_eq!(rows(&actual), rows(&expected), "{query}, {range:?}");
             }
         }
+    }
+
+    /// The store hands out one-row slices of one batch, and a raw range
+    /// selector passes its label column through. So the collected batches
+    /// share buffers. A pool that holds each buffer once must admit them.
+    #[tokio::test]
+    async fn the_collector_charges_a_shared_buffer_once() {
+        let source = MemorySeriesSource::try_new(
+            (0..64)
+                .map(|i| {
+                    let pod = format!("pod{i}");
+                    Series::new(&[("__name__", "x"), ("pod", &pod)], vec![0], vec![1.0]).unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+        .rows_per_batch(NonZeroUsize::new(1).unwrap());
+        let engine = Engine::new();
+        let expr = promql_parser::parse_expr("x[1m]").unwrap();
+
+        let state = engine.ctx.state();
+        let plan = crate::plan::plan_instant(&state, &source, &expr, 0)
+            .await
+            .unwrap();
+        let prepared = engine.prepare_plan(&state, plan).await.unwrap();
+        let exec = reset_plan_states(Arc::clone(prepared.physical_plan())).unwrap();
+        let raw = physical_plan::collect(exec, state.task_ctx())
+            .await
+            .unwrap();
+        let mut counter = RecordBatchMemoryCounter::new();
+        let retained: usize = raw.iter().map(|batch| counter.count_batch(batch)).sum();
+        let per_batch: usize = raw.iter().map(RecordBatch::get_array_memory_size).sum();
+        assert!(
+            per_batch > retained,
+            "no shared buffer: {per_batch} <= {retained}"
+        );
+
+        let result = engine
+            .instant_query_expr_async(limited(retained), &source, &expr, 0)
+            .await;
+        assert!(result.is_ok(), "{result:?}");
     }
 }
