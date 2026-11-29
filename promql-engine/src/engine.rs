@@ -20,12 +20,14 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::error::DataFusionError;
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::{self, ExecutionPlan};
 use datafusion::prelude::{SessionConfig, SessionContext};
 
+use promql_parser::ast::Expr;
 use promql_parser::{Parser, ParserOptions};
 
 use crate::error::EngineError;
@@ -45,9 +47,10 @@ use crate::{absent, aggregate, binary, elementwise, labels, matrix, sort, to_sca
 /// `EngineOptions { parser: ParserOptions::all(), ..Default::default() }`.
 #[derive(Debug, Clone, Default)]
 pub struct EngineOptions {
-    /// What the engine's parser accepts. Every query path parses with
+    /// What the engine's parser accepts. The text query paths parse with
     /// these, so an experimental construct is refused with upstream's
-    /// message unless its gate is on here.
+    /// message unless its gate is on here. A caller of the `*_expr_async`
+    /// methods parses with its own options.
     pub parser: ParserOptions,
 }
 
@@ -210,7 +213,7 @@ impl Engine {
         crate::plan::plan_instant(&self.ctx.state(), source, &expr, at_ms).await
     }
 
-    fn parse(&self, query: &str) -> Result<promql_parser::ast::Expr, EngineError> {
+    fn parse(&self, query: &str) -> Result<Expr, EngineError> {
         Parser::new(self.options.parser)
             .parse_expr(query)
             .map_err(EngineError::Parse)
@@ -229,12 +232,16 @@ impl Engine {
         range: &RangeQuery,
     ) -> Result<PreparedQuery, EngineError> {
         let plan = self.plan_async(source, query, range).await?;
-        self.prepare_plan(plan).await
+        self.prepare_plan(&self.ctx.state(), plan).await
     }
 
-    // Both public query paths capture ordering before optimization and execute
-    // through the same reset/finalization boundary, including raw instant matrices.
-    async fn prepare_plan(&self, plan: LogicalPlan) -> Result<PreparedQuery, EngineError> {
+    /// Every query path prepares here, so each one reads its result order
+    /// from the logical root before the optimizer rewrites the plan.
+    async fn prepare_plan(
+        &self,
+        state: &SessionState,
+        plan: LogicalPlan,
+    ) -> Result<PreparedQuery, EngineError> {
         // Prometheus Engine.execEvalStmt (83962c35) label-orders matrices,
         // while explicit instant sorts can order vectors. Preserve the existing
         // direct logical-root policy before optimization: a sort below a
@@ -245,19 +252,20 @@ impl Engine {
             ResultOrder::LabelSet
         };
         Ok(PreparedQuery {
-            physical_plan: self.lower(plan).await?,
+            // Planned under `state`, so the physical plan uses its runtime.
+            // `SessionContext::execute_logical_plan` would always use the
+            // runtime of the engine.
+            physical_plan: state.create_physical_plan(&plan).await?,
             result_order,
         })
     }
 
-    async fn lower(&self, plan: LogicalPlan) -> Result<Arc<dyn ExecutionPlan>, EngineError> {
-        let exec = self
-            .ctx
-            .execute_logical_plan(plan)
-            .await?
-            .create_physical_plan()
-            .await?;
-        Ok(exec)
+    /// Plan-time `select` sees the memory pool of `runtime` through the
+    /// `Session` it gets, and execution reserves from the same pool.
+    fn query_state(&self, runtime: Arc<RuntimeEnv>) -> SessionState {
+        SessionStateBuilder::new_from_existing(self.ctx.state())
+            .with_runtime_env(runtime)
+            .build()
     }
 
     /// Evaluate a range query. Batches are in the canonical schema
@@ -273,8 +281,40 @@ impl Engine {
         query: &str,
         range: &RangeQuery,
     ) -> Result<Vec<RecordBatch>, EngineError> {
-        let prepared = self.prepare_async(source, query, range).await?;
-        self.execute_async(&prepared).await
+        let expr = self.parse(query)?;
+        self.range_query_in(&self.ctx.state(), source, &expr, range)
+            .await
+    }
+
+    /// [`Self::range_query_async`] for a parsed `expr`, under `runtime`.
+    ///
+    /// A caller that rewrites the expression before it plans, or that gives
+    /// each query its own memory pool or disk policy, uses this. Plan-time
+    /// `select` and execution both run under `runtime`, so a limited pool
+    /// bounds the reservations of the whole query. The caller parses `expr`
+    /// with its own options, so [`EngineOptions::parser`] does not apply.
+    /// Must run on a Tokio runtime, see [`Self::plan_async`].
+    pub async fn range_query_expr_async(
+        &self,
+        runtime: Arc<RuntimeEnv>,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        range: &RangeQuery,
+    ) -> Result<Vec<RecordBatch>, EngineError> {
+        self.range_query_in(&self.query_state(runtime), source, expr, range)
+            .await
+    }
+
+    async fn range_query_in(
+        &self,
+        state: &SessionState,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        range: &RangeQuery,
+    ) -> Result<Vec<RecordBatch>, EngineError> {
+        let plan = crate::plan::plan(state, source, expr, range).await?;
+        let prepared = self.prepare_plan(state, plan).await?;
+        collect(&prepared, state.task_ctx()).await
     }
 
     /// Evaluate a query at one instant and answer with the type the
@@ -295,13 +335,39 @@ impl Engine {
         at_ms: i64,
     ) -> Result<InstantResult, EngineError> {
         let expr = self.parse(query)?;
-        if let Some(s) = crate::plan::string_literal(&expr) {
+        self.instant_query_in(&self.ctx.state(), source, &expr, at_ms)
+            .await
+    }
+
+    /// [`Self::instant_query_async`] for a parsed `expr`, under `runtime`,
+    /// as [`Self::range_query_expr_async`] is for a range query. The caller
+    /// parses `expr` with its own options, so [`EngineOptions::parser`] does
+    /// not apply.
+    pub async fn instant_query_expr_async(
+        &self,
+        runtime: Arc<RuntimeEnv>,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        at_ms: i64,
+    ) -> Result<InstantResult, EngineError> {
+        self.instant_query_in(&self.query_state(runtime), source, expr, at_ms)
+            .await
+    }
+
+    async fn instant_query_in(
+        &self,
+        state: &SessionState,
+        source: &dyn SeriesSource,
+        expr: &Expr,
+        at_ms: i64,
+    ) -> Result<InstantResult, EngineError> {
+        if let Some(s) = crate::plan::string_literal(expr) {
             return Ok(InstantResult::String(s.to_owned()));
         }
-        let plan = crate::plan::plan_instant(&self.ctx.state(), source, &expr, at_ms).await?;
-        let prepared = self.prepare_plan(plan).await?;
-        let batches = self.execute_async(&prepared).await?;
-        match value_type(&expr) {
+        let plan = crate::plan::plan_instant(state, source, expr, at_ms).await?;
+        let prepared = self.prepare_plan(state, plan).await?;
+        let batches = collect(&prepared, state.task_ctx()).await?;
+        match value_type(expr) {
             ValueType::Vector => Ok(InstantResult::Vector(batches)),
             ValueType::Matrix => Ok(InstantResult::Matrix(batches)),
             // `Scalar{V: mat[0].Floats[0].F}`: a scalar is planned as one
@@ -351,14 +417,7 @@ impl Engine {
         &self,
         prepared: &PreparedQuery,
     ) -> Result<Vec<RecordBatch>, EngineError> {
-        // Never execute the template: resetting only after collection would
-        // miss cancellation and let concurrent executions share exchange state.
-        // SeriesSetExec::reset_state also resets its protected source subtree.
-        let exec = reset_plan_states(Arc::clone(prepared.physical_plan())).map_err(lift)?;
-        let batches = physical_plan::collect(exec, self.ctx.task_ctx())
-            .await
-            .map_err(lift)?;
-        labelset::finalize(&batches, prepared.result_order == ResultOrder::Preserve)
+        collect(prepared, self.ctx.task_ctx()).await
     }
 
     /// [`Self::range_query_async`], blocking on the engine's own runtime.
@@ -400,6 +459,18 @@ impl Engine {
     }
 }
 
+async fn collect(
+    prepared: &PreparedQuery,
+    task_ctx: Arc<TaskContext>,
+) -> Result<Vec<RecordBatch>, EngineError> {
+    // Never execute the template: resetting only after collection would
+    // miss cancellation and let concurrent executions share exchange state.
+    // SeriesSetExec::reset_state also resets its protected source subtree.
+    let exec = reset_plan_states(Arc::clone(prepared.physical_plan())).map_err(lift)?;
+    let batches = physical_plan::collect(exec, task_ctx).await.map_err(lift)?;
+    labelset::finalize(&batches, prepared.result_order == ResultOrder::Preserve)
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         // A plain drop of a `Runtime` waits for its blocking workers, which
@@ -433,6 +504,8 @@ mod tests {
 
     use async_trait::async_trait;
     use datafusion::catalog::Session;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use promql_parser::ast::LabelMatcher;
 
     use super::*;
@@ -535,6 +608,154 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A store that records, for each select, the limit of the memory pool
+    /// that the select can reserve from. `None` is a pool with no limit.
+    #[derive(Debug)]
+    struct PoolSource {
+        inner: MemorySeriesSource,
+        limits: std::sync::Mutex<Vec<Option<usize>>>,
+    }
+
+    #[async_trait]
+    impl SeriesSource for PoolSource {
+        async fn select(
+            &self,
+            state: &dyn Session,
+            matchers: &[LabelMatcher],
+            hints: SelectHints,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            let limit = match state.runtime_env().memory_pool.memory_limit() {
+                datafusion::execution::memory_pool::MemoryLimit::Finite(n) => Some(n),
+                _ => None,
+            };
+            self.limits.lock().unwrap().push(limit);
+            self.inner.select(state, matchers, hints).await
+        }
+    }
+
+    fn pods() -> MemorySeriesSource {
+        MemorySeriesSource::try_new(
+            [("cpu20", 1.0), ("cpu3", 2.0), ("cpu100", 3.0)]
+                .into_iter()
+                .map(|(pod, value)| {
+                    Series::new(
+                        &[("__name__", "x"), ("pod", pod)],
+                        vec![0, 1, 2],
+                        vec![value; 3],
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn limited(bytes: usize) -> Arc<RuntimeEnv> {
+        RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes)))
+            .build_arc()
+            .unwrap()
+    }
+
+    fn is_resources_exhausted<T>(result: &Result<T, EngineError>) -> bool {
+        matches!(result, Err(EngineError::DataFusion(e))
+            if matches!(e.find_root(), DataFusionError::ResourcesExhausted(_)))
+    }
+
+    #[tokio::test]
+    async fn the_expr_methods_answer_as_the_text_methods() {
+        let source = pods();
+        let engine = Engine::new();
+        for query in ["x", "sum by (pod) (x)", "sort_desc(x)", "x[1m]"] {
+            let expr = promql_parser::parse_expr(query).unwrap();
+            let text = engine.instant_query_async(&source, query, 2).await.unwrap();
+            let parsed = engine
+                .instant_query_expr_async(limited(1 << 30), &source, &expr, 2)
+                .await
+                .unwrap();
+            match (text, parsed) {
+                (InstantResult::Vector(a), InstantResult::Vector(b))
+                | (InstantResult::Matrix(a), InstantResult::Matrix(b)) => {
+                    assert_eq!(a, b, "{query}")
+                }
+                (a, b) => panic!("{query}: {a:?} and {b:?}"),
+            }
+        }
+        let range = RangeQuery::new(0, 2, 1);
+        for query in ["x", "sum by (pod) (x)", "rate(x[1m])"] {
+            let expr = promql_parser::parse_expr(query).unwrap();
+            let text = engine
+                .range_query_async(&source, query, &range)
+                .await
+                .unwrap();
+            let parsed = engine
+                .range_query_expr_async(limited(1 << 30), &source, &expr, &range)
+                .await
+                .unwrap();
+            assert_eq!(parsed, text, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_time_select_sees_the_pool_of_the_runtime() {
+        const LIMIT: usize = 1 << 30;
+        let source = PoolSource {
+            inner: pods(),
+            limits: Default::default(),
+        };
+        let engine = Engine::new();
+        let expr = promql_parser::parse_expr("x").unwrap();
+        engine
+            .instant_query_expr_async(limited(LIMIT), &source, &expr, 0)
+            .await
+            .unwrap();
+        engine
+            .range_query_expr_async(limited(LIMIT), &source, &expr, &RangeQuery::new(0, 2, 1))
+            .await
+            .unwrap();
+        let limits = std::mem::take(&mut *source.limits.lock().unwrap());
+        assert!(!limits.is_empty());
+        assert!(limits.iter().all(|l| *l == Some(LIMIT)), "{limits:?}");
+
+        engine.instant_query_async(&source, "x", 0).await.unwrap();
+        let limits = source.limits.lock().unwrap();
+        assert!(!limits.is_empty());
+        assert!(limits.iter().all(Option::is_none), "{limits:?}");
+    }
+
+    /// SeriesEvalExec reserves while it runs, so a pool of one byte refuses
+    /// the query only when execution reserves from the pool of the runtime.
+    #[tokio::test]
+    async fn execution_reserves_from_the_pool_of_the_runtime() {
+        let source = pods();
+        let engine = Engine::new();
+        let expr = promql_parser::parse_expr("x").unwrap();
+        let instant = engine
+            .instant_query_expr_async(limited(1), &source, &expr, 0)
+            .await;
+        assert!(is_resources_exhausted(&instant), "{instant:?}");
+        let range = engine
+            .range_query_expr_async(limited(1), &source, &expr, &RangeQuery::new(0, 2, 1))
+            .await;
+        assert!(is_resources_exhausted(&range), "{range:?}");
+        engine.instant_query_async(&source, "x", 0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_expr_methods_skip_the_parser_options_of_the_engine() {
+        let source = pods();
+        let engine = Engine::new();
+        let query = "sort_by_label(x, \"pod\")";
+        let text = engine.instant_query_async(&source, query, 0).await;
+        assert!(matches!(text, Err(EngineError::Parse(_))), "{text:?}");
+
+        let expr = Parser::new(ParserOptions::all()).parse_expr(query).unwrap();
+        engine
+            .instant_query_expr_async(limited(1 << 30), &source, &expr, 0)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
